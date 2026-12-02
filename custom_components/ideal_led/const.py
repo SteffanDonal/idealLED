@@ -7,6 +7,10 @@ CONF_SETTLE = "settle"
 DEFAULT_SETTLE = 3  # seconds to wait after connecting before the first write
 CONF_GAMMA = "gamma"
 DEFAULT_GAMMA = 1.0  # 1.0 = no correction (send the plain HS->RGB value)
+CONF_MAX_BRIGHTNESS = "max_brightness"
+DEFAULT_MAX_BRIGHTNESS = 100  # percent; full HA brightness sends this LIGHT value (TYPE2)
+CONF_LED_COUNT = "led_count"
+DEFAULT_LED_COUNT = 100  # used locally to size drawings; never written to the controller
 
 COMMAND_BYTES = {
     "TYPE1" : {
@@ -22,12 +26,7 @@ COMMAND_BYTES = {
     "TYPE2" : {
         "turn_on_bytes"  : bytearray.fromhex("05 54 55 52 4E 01 00 00 00 00 00 00 00 00 00 00"),
         "turn_off_bytes" : bytearray.fromhex("05 54 55 52 4E 00 00 00 00 00 00 00 00 00 00 00"),
-        "rgb_bytes" :      bytearray.fromhex("0F 53 47 4C 53 00 00 64 50 1F 00 00 1F 00 00 32"),
-        "red_offset" :     9,
-        "green_offset" :   10,
-        "blue_offset" :    11,
-        "effects_bytes" :  bytearray.fromhex("0A 4D 55 4C 54 08 00 64 50 07 32 00 00 00 00 00"),
-        "effect_offset" :  5,
+        # Everything else for TYPE2 is built in protocol.py
     }
 }
 

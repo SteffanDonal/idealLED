@@ -1,0 +1,77 @@
+draw:
+  name: Draw
+  description: Paint individual LEDs live. Switches the light to the Drawing effect.
+  target:
+    entity:
+      integration: ideal_led
+      domain: light
+  fields:
+    items:
+      name: Items
+      description: "List of {position, rgb} or {start, end, rgb}. Positions are zero-based."
+      required: true
+      example: '[{"position": 0, "rgb": [0, 255, 0]}, {"start": 10, "end": 19, "rgb": [255, 0, 0]}]'
+      selector:
+        object:
+
+fill:
+  name: Fill
+  description: Paint the whole string one colour live. Switches the light to the Drawing effect.
+  target:
+    entity:
+      integration: ideal_led
+      domain: light
+  fields:
+    rgb:
+      name: Colour
+      description: Red, green, blue (0-255 each).
+      required: true
+      example: "[0, 0, 0]"
+      selector:
+        object:
+
+upload_drawing:
+  name: Upload drawing
+  description: Replace the drawing stored on the controller. Play it with the Saved drawing effect.
+  target:
+    entity:
+      integration: ideal_led
+      domain: light
+  fields:
+    items:
+      name: Items
+      description: "List of {position, rgb} or {start, end, rgb}. LEDs not listed are off."
+      required: true
+      example: '[{"start": 0, "end": 49, "rgb": [255, 0, 0]}, {"start": 50, "end": 99, "rgb": [0, 0, 255]}]'
+      selector:
+        object:
+
+upload_scene_cycle:
+  name: Upload scene cycle
+  description: Replace the scene cycle stored on the controller. Play it with the Scene cycle effect.
+  target:
+    entity:
+      integration: ideal_led
+      domain: light
+  fields:
+    interval:
+      name: Interval
+      description: Seconds each scene is shown.
+      required: true
+      example: 10
+      selector:
+        number:
+          min: 1
+          max: 65535
+          unit_of_measurement: s
+          mode: box
+    scenes:
+      name: Scenes
+      description: >-
+        1 to 8 scenes. Each is {effect: Solid, rgb}, {effect: "Basic N", colors: [a, b]},
+        {effect: "Multicolour N", colors: [2 to 7 colours]} or {drawing: [items]}.
+        Optional speed and reverse. Omitted colours come from the palette lights.
+      required: true
+      example: '[{"effect": "Solid", "rgb": [255, 0, 0]}, {"effect": "Multicolour 1"}, {"drawing": [{"position": 0, "rgb": [0, 255, 0]}]}]'
+      selector:
+        object:

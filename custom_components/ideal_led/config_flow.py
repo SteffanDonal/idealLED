@@ -16,7 +16,10 @@ from homeassistant.components.bluetooth import (
 from bluetooth_sensor_state_data import BluetoothData
 from home_assistant_bluetooth import BluetoothServiceInfo
 
-from .const import DOMAIN, NAME_PREFIXES, CONF_DELAY, CONF_SETTLE, DEFAULT_SETTLE, CONF_GAMMA, DEFAULT_GAMMA
+from .const import (
+    DOMAIN, NAME_PREFIXES, CONF_DELAY, CONF_SETTLE, DEFAULT_SETTLE, CONF_GAMMA, DEFAULT_GAMMA,
+    CONF_MAX_BRIGHTNESS, DEFAULT_MAX_BRIGHTNESS, CONF_LED_COUNT, DEFAULT_LED_COUNT,
+)
 import logging
 
 LOGGER = logging.getLogger(__name__)
@@ -235,6 +238,8 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
                 CONF_DELAY: user_input[CONF_DELAY],
                 CONF_SETTLE: user_input[CONF_SETTLE],
                 CONF_GAMMA: user_input[CONF_GAMMA],
+                CONF_MAX_BRIGHTNESS: user_input[CONF_MAX_BRIGHTNESS],
+                CONF_LED_COUNT: user_input[CONF_LED_COUNT],
             })
 
         return self.async_show_form(
@@ -247,6 +252,12 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
                     ),
                     vol.Optional(CONF_GAMMA, default=options.get(CONF_GAMMA, DEFAULT_GAMMA)): vol.All(
                         vol.Coerce(float), vol.Range(min=1, max=3)
+                    ),
+                    vol.Optional(CONF_MAX_BRIGHTNESS, default=options.get(CONF_MAX_BRIGHTNESS, DEFAULT_MAX_BRIGHTNESS)): vol.All(
+                        vol.Coerce(int), vol.Range(min=1, max=100)
+                    ),
+                    vol.Optional(CONF_LED_COUNT, default=options.get(CONF_LED_COUNT, DEFAULT_LED_COUNT)): vol.All(
+                        vol.Coerce(int), vol.Range(min=1, max=400)
                     ),
                 }
             ), errors=errors

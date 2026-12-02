@@ -24,6 +24,9 @@ async def async_get_config_entry_diagnostics(
         "firmware_version": instance.firmware_version,
         "model": instance._model,
         "command_type": instance._command_type,
+        "pcb_version": instance._pcb_version,
+        "controller_firmware": instance._controller_firmware,
+        "effect": instance.effect,
         "advert": instance.advert,
         # Shadow mode: what the candidate advert mapping would have picked
         "advert_suggested_command_type": instance.advert_suggested_command_type,

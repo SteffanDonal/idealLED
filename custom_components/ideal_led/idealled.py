@@ -2,8 +2,9 @@ import asyncio
 
 # from datetime import datetime
 from homeassistant.components import bluetooth
-from homeassistant.exceptions import ConfigEntryNotReady
+from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
 from homeassistant.components.light import ColorMode
+from . import protocol
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from bleak.backends.device import BLEDevice
 from bleak.backends.service import BleakGATTCharacteristic, BleakGATTServiceCollection
@@ -68,6 +69,36 @@ for i in range(1, 11):
 
 EFFECT_LIST = sorted(EFFECT_MAP)
 EFFECT_ID_NAME = {v: k for k, v in EFFECT_MAP.items()}
+
+# TYPE2 effects: name -> (kind, zero-based index).  The light's effect list is
+# the mode selector, since the controller is in one mode at a time.
+EFFECT_DRAWING = "Drawing"
+EFFECT_SAVED_DRAWING = "Saved drawing"
+EFFECT_SCENE_CYCLE = "Scene cycle"
+SCENE_SOLID = "Solid"
+TYPE2_EFFECTS = {
+    **{f"Basic {i + 1}": ("basic", i) for i in range(protocol.BASIC_PRESETS)},
+    **{f"Multicolour {i + 1}": ("multicolour", i) for i in range(len(protocol.MULTICOLOUR_MODELS))},
+    **{f"Microphone {i + 1}": ("microphone", i) for i in range(protocol.MICROPHONE_MODES)},
+    EFFECT_DRAWING: ("drawing", 0),
+    EFFECT_SAVED_DRAWING: ("saved_drawing", 0),
+    EFFECT_SCENE_CYCLE: ("scene_cycle", 0),
+}
+
+# Palette slots: two colours for the basic presets, seven for multicolour
+PALETTE_BASIC = ("a", "b")
+PALETTE_MULTICOLOUR = ("m1", "m2", "m3", "m4", "m5", "m6", "m7")
+PALETTE_DEFAULTS = {
+    "a": (255, 0, 0),
+    "b": (0, 0, 255),
+    **{
+        key: tuple(round(c * 255) for c in colorsys.hsv_to_rgb(i / 7, 1, 1))
+        for i, key in enumerate(PALETTE_MULTICOLOUR)
+    },
+}
+
+ACK_TIMEOUT = 5  # seconds to wait for each reply in an upload handshake
+DRAW_WRITE_GAP = 0.02  # seconds between live drawing writes
 
 NAME_ARRAY = list(NAME_PREFIXES)
 WRITE_CMD_CHARACTERISTIC_UUIDS = ["d44bc439-abfd-45a2-b575-925416129600"]
@@ -209,9 +240,19 @@ def retry_bluetooth_connection_error(func: WrapFuncType) -> WrapFuncType:
 
 
 class IDEALLEDInstance:
-    def __init__(self, address, delay: int, fw_version: str, hass, settle: float = 3, gamma: float = 1.0, entry_id: str | None = None) -> None:
+    def __init__(self, address, delay: int, fw_version: str, hass, settle: float = 3, gamma: float = 1.0, entry_id: str | None = None, max_brightness: int = 100, led_count: int = 100) -> None:
         # Config entry that owns the device; None for the config flow's instance
         self._entry_id = entry_id
+        self._max_brightness = max_brightness
+        self._led_count = led_count
+        self._reverse = False
+        self._mic_sensitivity = 100
+        # Palette slot -> [rgb, on]
+        self._palette = {key: [rgb, True] for key, rgb in PALETTE_DEFAULTS.items()}
+        self._flow_lock: asyncio.Lock = asyncio.Lock()
+        self._ack_queue: asyncio.Queue | None = None
+        self._pcb_version: str | None = None
+        self._controller_firmware: str | None = None
         self.loop = asyncio.get_running_loop()
         self._mac = address
         self._delay = delay
@@ -409,14 +450,25 @@ class IDEALLEDInstance:
         # This doesn't work.  I can't get the controller to send notifications.
         # Updated:  Looks like newer controllers do send notifications.
         """Handle BLE notifications from the device.  Update internal state to reflect the device state."""
-        clear_data = _aes_ecb_decrypt(SECRET_ENCRYPTION_KEY, data)
         LOGGER.debug(
             f"BLE Notification raw: {self.name}: {bytearray_to_hex_format(data)}"
         )
+        try:
+            clear_data = _aes_ecb_decrypt(SECRET_ENCRYPTION_KEY, data)
+        except ValueError:
+            return  # not a whole number of AES blocks
         LOGGER.debug(
             f"BLE Notification decrypted: {self.name}: {bytearray_to_hex_format(clear_data)}"
         )
-        # self.local_callback()
+        text = protocol.notification_text(clear_data)
+        version = protocol.parse_version(text)
+        if version is not None:
+            if version[0] == 0:
+                self._pcb_version = version[1]
+            else:
+                self._controller_firmware = version[1]
+        if self._ack_queue is not None:
+            self._ack_queue.put_nowait(text)
 
     @property
     def mac(self):
@@ -558,7 +610,13 @@ class IDEALLEDInstance:
         return self._hs_color
 
     @property
+    def is_type2(self) -> bool:
+        return self._command_type == "TYPE2"
+
+    @property
     def effect_list(self) -> list[str]:
+        if self.is_type2:
+            return list(TYPE2_EFFECTS)
         return EFFECT_LIST
 
     @property
@@ -572,6 +630,10 @@ class IDEALLEDInstance:
     async def set_brightness(self, brightness: int):
         LOGGER.debug("Brightness only requested: " + str(brightness))
         LOGGER.debug("Current brightness: " + str(self._brightness))
+        if self.is_type2:
+            self._brightness = max(1, min(255, brightness))
+            await self._send_brightness()
+            return
         if brightness == self._brightness:
             return
         else:
@@ -601,6 +663,11 @@ class IDEALLEDInstance:
         LOGGER.debug("Calculated RGB colour (gamma %s): %s", self._gamma, rgb_color)
         self._effect = None
         self._color_mode = ColorMode.HS
+        if self.is_type2:
+            if brightness is not None:
+                self._brightness = max(1, min(255, brightness))
+            await self._apply_mode()
+            return
         if brightness is None:
             LOGGER.debug(
                 "Brightness not specified, using current value: %s", self._brightness
@@ -635,29 +702,242 @@ class IDEALLEDInstance:
     @retry_bluetooth_connection_error
     # effect, reverse=0, speed=50, saturation=50, colour_data=COLOUR_DATA
     async def set_effect(self, effect: str, brightness: int | None = NotImplemented):
-        if effect not in EFFECT_LIST:
+        if effect not in self.effect_list:
             LOGGER.error("Effect %s not supported", effect)
+            return
+        if self.is_type2:
+            self._effect = effect
+            if brightness not in (None, NotImplemented):
+                self._brightness = max(1, min(255, brightness))
+            await self._apply_mode()
             return
         self._effect = effect
         self._color_mode = ColorMode.BRIGHTNESS
         effect_id = EFFECT_MAP.get(effect)
         if effect_id > 11: effect = 11
-        brightness_pct = int(brightness /255 * 100)
-        # packet = bytearray.fromhex("0A 4D 55 4C 54 08 00 64 50 07 32 00 00 00 00 00")
-        # packet = bytearray.fromhex("06 4C 49 47 48 54 0C 00 00 00 00 00 00 00 00 00")
         packet = COMMAND_BYTES[self._command_type]["effects_bytes"]
-        if self._command_type == "TYPE1":
-            await self._write(packet)
-            await self.write_colour_data_type1(effect_id)
+        await self._write(packet)
+        await self.write_colour_data_type1(effect_id)
 
-        elif self._command_type == "TYPE2":
-            packet[COMMAND_BYTES[self._command_type]["effect_offset"]]  = effect_id
-            packet[6]  = 0 # reverse
-            packet[8]  = self._effect_speed # speed (1-100)
-            packet[10] = brightness_pct # 2024-11-16 Was: 100 # This was here before: brightness_pct # 50 # saturation (brightness?)
-            await self._write(packet)
-            await self.write_colour_data_type2()
-        
+    # --- TYPE2 ----------------------------------------------------------------
+
+    def _require_type2(self) -> None:
+        if not self.is_type2:
+            raise HomeAssistantError(f"{self.name} does not support this (it is not a TYPE2 controller)")
+
+    def _light_percent(self) -> int:
+        """HA brightness (1..255) -> LIGHT value, scaled by the maximum brightness option."""
+        return max(1, min(100, round(self._brightness / 255 * self._max_brightness)))
+
+    @retry_bluetooth_connection_error
+    async def _send_brightness(self) -> None:
+        await self._write(protocol.light(self._light_percent()))
+
+    def _solid_rgb(self) -> tuple[int, int, int]:
+        hue, saturation = self._hs_color
+        rgb = colorsys.hsv_to_rgb(hue / 360, saturation / 100, 1)
+        return tuple(round(255 * (x ** self._gamma)) for x in rgb)
+
+    def _multicolours(self) -> list[tuple[int, int, int]]:
+        """The multicolour palette slots that are on; the first two if fewer than two are."""
+        slots = [self._palette[key] for key in PALETTE_MULTICOLOUR]
+        colours = [rgb for rgb, on in slots if on]
+        if len(colours) < protocol.MIN_MULTICOLOURS:
+            colours = [rgb for rgb, _ in slots[: protocol.MIN_MULTICOLOURS]]
+        return colours
+
+    async def _apply_mode(self) -> None:
+        """Send the current mode (solid colour or the selected effect), then brightness."""
+        kind, index = TYPE2_EFFECTS[self._effect] if self._effect else ("solid", 0)
+        if kind == "solid":
+            rgb = self._solid_rgb()
+            await self._write(protocol.basic(0, rgb, rgb, self._effect_speed, False))
+        elif kind == "basic":
+            await self._write(protocol.basic(
+                index, self._palette["a"][0], self._palette["b"][0], self._effect_speed, self._reverse
+            ))
+        elif kind == "multicolour":
+            colours = self._multicolours()
+            await self._upload(
+                protocol.multicolour_setup(index, len(colours), self._effect_speed, self._reverse),
+                "MULTOK",
+                protocol.multicolour_packets(colours),
+                "MULTREOK",
+                "MULTCPOK",
+            )
+        elif kind == "microphone":
+            await self._write(protocol.microphone(index, self._mic_sensitivity))
+        elif kind == "drawing":
+            await self._write(protocol.drawing_enter())
+        elif kind == "saved_drawing":
+            await self._write(protocol.saved_drawing_play(True))
+        elif kind == "scene_cycle":
+            await self._write(protocol.scene_cycle_play(True))
+        await self._write(protocol.light(self._light_percent()))
+
+    async def _upload(self, setup, start_ack, packets, packet_ack, last_packet_ack, complete=None, complete_ack=None) -> None:
+        """An acknowledged transfer: setup block, bulk packets, optional completion block."""
+        async with self._flow_lock:
+            await self._ensure_connected()
+            self._ack_queue = asyncio.Queue()
+            try:
+                await self._write(setup)
+                await self._wait_ack(start_ack)
+                for index, packet in enumerate(packets):
+                    await self._write_colour_data(packet)
+                    await self._wait_ack(last_packet_ack if index == len(packets) - 1 else packet_ack)
+                if complete is not None:
+                    await self._write(complete)
+                    await self._wait_ack(complete_ack)
+            finally:
+                self._ack_queue = None
+
+    async def _wait_ack(self, expected: str) -> None:
+        try:
+            while True:
+                text = await asyncio.wait_for(self._ack_queue.get(), ACK_TIMEOUT)
+                if text.startswith("ERROR"):
+                    raise HomeAssistantError(f"{self.name} rejected the transfer (waiting for {expected})")
+                if text == expected:
+                    return
+        except asyncio.TimeoutError as err:
+            raise HomeAssistantError(f"{self.name} did not reply with {expected}") from err
+
+    def palette(self, key: str) -> tuple[tuple[int, int, int], bool]:
+        rgb, on = self._palette[key]
+        return rgb, on
+
+    def restore_palette(self, key: str, rgb, on: bool) -> None:
+        self._palette[key] = [tuple(rgb), on]
+
+    @retry_bluetooth_connection_error
+    async def set_palette(self, key: str, rgb, on: bool) -> None:
+        """Store a palette slot and re-send the active effect if it uses it."""
+        self._palette[key] = [tuple(rgb), on]
+        kind = TYPE2_EFFECTS[self._effect][0] if self._effect in TYPE2_EFFECTS else None
+        uses_slot = (kind == "basic" and key in PALETTE_BASIC) or (
+            kind == "multicolour" and key in PALETTE_MULTICOLOUR
+        )
+        if self.is_type2 and self._is_on and uses_slot:
+            await self._apply_mode()
+
+    @property
+    def reverse(self) -> bool:
+        return self._reverse
+
+    @retry_bluetooth_connection_error
+    async def set_reverse(self, reverse: bool) -> None:
+        self._require_type2()
+        self._reverse = reverse
+        await self._write(protocol.direction(reverse))
+
+    @retry_bluetooth_connection_error
+    async def locate(self) -> None:
+        self._require_type2()
+        await self._write(protocol.locate())
+
+    @property
+    def mic_sensitivity(self) -> int:
+        return self._mic_sensitivity
+
+    @retry_bluetooth_connection_error
+    async def set_mic_sensitivity(self, sensitivity: int) -> None:
+        self._require_type2()
+        self._mic_sensitivity = max(10, min(100, sensitivity))
+        if self._is_on and self._effect in TYPE2_EFFECTS and TYPE2_EFFECTS[self._effect][0] == "microphone":
+            await self._write(protocol.microphone(TYPE2_EFFECTS[self._effect][1], self._mic_sensitivity))
+
+    async def _enter_drawing(self) -> None:
+        if not self._is_on:
+            await self.turn_on()
+        if self._effect != EFFECT_DRAWING:
+            self._effect = EFFECT_DRAWING
+            await self._apply_mode()
+            self.local_callback()
+
+    @retry_bluetooth_connection_error
+    async def draw(self, items) -> None:
+        """Paint LEDs live.  items: [{position | start+end, rgb}]."""
+        self._require_type2()
+        pixels = protocol.expand_items(items, self._led_count)
+        await self._enter_drawing()
+        for position, rgb in pixels:
+            await self._write(protocol.draw_pixel(position, rgb))
+            await asyncio.sleep(DRAW_WRITE_GAP)
+
+    @retry_bluetooth_connection_error
+    async def fill(self, rgb) -> None:
+        """Paint the whole string one colour, live."""
+        self._require_type2()
+        await self._enter_drawing()
+        await self._write(protocol.draw_fill(self._led_count, tuple(rgb)))
+
+    @retry_bluetooth_connection_error
+    async def upload_drawing(self, items) -> None:
+        """Replace the controller's saved drawing.  LEDs not named are black."""
+        self._require_type2()
+        data = protocol.rle(protocol.canvas(items, self._led_count))
+        await self._upload(
+            protocol.drawing_setup(data), "DOOTOK",
+            protocol.bulk_packets(data), "DOOTREOK", "DOOTREOK",
+            protocol.drawing_complete(), "DOOTCPOK",
+        )
+        if self._is_on and self._effect == EFFECT_SAVED_DRAWING:
+            await self._apply_mode()
+
+    def _scene(self, scene: dict) -> tuple[int, bytes]:
+        """One upload_scene_cycle scene -> (scene type, payload)."""
+        speed = scene.get("speed", self._effect_speed)
+        reverse = scene.get("reverse", self._reverse)
+        if "drawing" in scene:
+            if "effect" in scene:
+                raise ValueError("a scene has either an effect or a drawing, not both")
+            return protocol.SCENE_DRAWING, protocol.rle(protocol.canvas(scene["drawing"], self._led_count))
+        effect = scene.get("effect")
+        colours = [tuple(c) for c in scene.get("colors", [])]
+        if effect == SCENE_SOLID:
+            if "rgb" not in scene:
+                raise ValueError("a Solid scene needs rgb")
+            rgb = tuple(scene["rgb"])
+            return protocol.SCENE_BASIC, protocol.scene_basic(0, rgb, rgb, speed, False)
+        kind, index = TYPE2_EFFECTS.get(effect, (None, 0))
+        if kind == "basic":
+            if not colours:
+                colours = [self._palette["a"][0], self._palette["b"][0]]
+            if len(colours) != 2:
+                raise ValueError(f"{effect} needs exactly two colors")
+            return protocol.SCENE_BASIC, protocol.scene_basic(index, colours[0], colours[1], speed, reverse)
+        if kind == "multicolour":
+            return protocol.SCENE_MULTICOLOUR, protocol.scene_multicolour(
+                index, colours or self._multicolours(), speed, reverse
+            )
+        raise ValueError(f"'{effect}' cannot be a scene; use Solid, Basic N, Multicolour N or a drawing")
+
+    @retry_bluetooth_connection_error
+    async def upload_scene_cycle(self, interval: int, scenes: list[dict]) -> None:
+        """Replace the controller's saved scene cycle."""
+        self._require_type2()
+        frames = protocol.scene_frames(interval, [self._scene(scene) for scene in scenes])
+        await self._upload(
+            protocol.scene_setup(len(scenes), len(frames)), "SPLAYOK",
+            frames, "SPLAREOK", "SPLAREOK",
+            protocol.scene_complete(), "SPLACPOK",
+        )
+        if self._is_on and self._effect == EFFECT_SCENE_CYCLE:
+            await self._apply_mode()
+
+    async def _request_versions(self, client) -> None:
+        """Ask for the PCB and firmware versions; the replies arrive as notifications."""
+        try:
+            for kind in (0, 1):
+                await client.write_gatt_char(
+                    self._write_uuid, _aes_ecb_encrypt(SECRET_ENCRYPTION_KEY, protocol.version(kind)), False
+                )
+        except Exception as error:  # diagnostics only, never block a connection
+            LOGGER.debug("%s: could not request versions: %s", self.name, error)
+
+    # --- TYPE1 ----------------------------------------------------------------
+
     @retry_bluetooth_connection_error
     async def write_colour_data_type1(self, effect_id: int):
         packet1 = bytearray.fromhex("0E 45 46 46 01 07 03 FF 00 00 FF 80 00 FF FF 00")
@@ -669,33 +949,6 @@ class IDEALLEDInstance:
         await self._write(packet1)
         await self._write(packet2)
         await self._write(packet3)
-    
-    @retry_bluetooth_connection_error
-    async def write_colour_data_type2(self):
-        # This is sent after switching to an effect to tell the device what sort of pattern to show.
-        # In the app you can edit this yourself, but HA doesn't have the UI for such a thing
-        # so for now I'm just going to hardcode it to a rainbow pattern.  You could change this to
-        # whatever you want, but for an effect the maximum length is 7 colours.
-        brightness_pct = (self._brightness / 255) * 100
-        colour_list = []
-        colour_divisions = int(360 / 7)
-        for i in range(7):
-            h = i * colour_divisions
-            r, g, b = colorsys.hsv_to_rgb(h / 360, 1, brightness_pct / 100.0)
-            r = int(r * 255)
-            g = int(g * 255)
-            b = int(b * 255)
-            colour_list.append((r, g, b))
-        #print(f"Colour list: {colour_list}")
-        length = len(colour_list)
-        colour_data = []
-        colour_data.append(length*3) # 3 bytes per colour
-        colour_data.append(0) # Don't know what this is, perhaps just a separator
-        for colour in colour_list:
-            colour_data.append(colour[0])
-            colour_data.append(colour[1])
-            colour_data.append(colour[2])
-        await self._write_colour_data(colour_data)
     
     @retry_bluetooth_connection_error
     async def write_colour_data(self, effect_id: int):
@@ -754,7 +1007,8 @@ class IDEALLEDInstance:
         LOGGER.debug("%s: Update in ideal led called", self.name)
         try:
             await self._ensure_connected()
-            self._is_on = False
+            if self._is_on is None:
+                self._is_on = False
         except Exception as error:
             self._is_on = None  # failed to connect, this should mark it as unavailable
             LOGGER.error("Error getting status: %s", error)
@@ -817,6 +1071,9 @@ class IDEALLEDInstance:
                 await asyncio.sleep(self._settle)
             if self._firmware_unknown():
                 await self._refresh_firmware(client)
+            # Diagnostics only.  Not for the config flow's instance, whose command type is not known yet.
+            if self.is_type2 and self._entry_id is not None and self._controller_firmware is None:
+                await self._request_versions(client)
 
     def _resolve_characteristics(self, services: BleakGATTServiceCollection) -> bool:
         """Resolve characteristics."""
@@ -905,6 +1162,12 @@ class IDEALLEDInstance:
         speed = max(1, min(100, speed))
         self._effect_speed = speed
         LOGGER.debug(f"Effect speed set to {speed}")
-        # If an effect is currently active, reapply it with the new speed
-        if self._effect is not None:
+        if self.is_type2:
+            await self._send_speed()
+        # TYPE1: if an effect is currently active, reapply it with the new speed
+        elif self._effect is not None:
             await self.set_effect(self._effect, self._brightness)
+
+    @retry_bluetooth_connection_error
+    async def _send_speed(self) -> None:
+        await self._write(protocol.speed(self._effect_speed))

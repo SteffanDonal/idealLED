@@ -4,12 +4,15 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, Event, callback
 from homeassistant.const import CONF_MAC, EVENT_HOMEASSISTANT_STOP
 
-from .const import DOMAIN, CONF_DELAY, CONF_SETTLE, DEFAULT_SETTLE, CONF_GAMMA, DEFAULT_GAMMA
+from .const import (
+    DOMAIN, CONF_DELAY, CONF_SETTLE, DEFAULT_SETTLE, CONF_GAMMA, DEFAULT_GAMMA,
+    CONF_MAX_BRIGHTNESS, DEFAULT_MAX_BRIGHTNESS, CONF_LED_COUNT, DEFAULT_LED_COUNT,
+)
 from .idealled import IDEALLEDInstance
 import logging
 
 LOGGER = logging.getLogger(__name__)
-PLATFORMS = ["light", "number"]
+PLATFORMS = ["light", "number", "switch", "button"]
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up from a config entry."""
@@ -23,7 +26,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     LOGGER.debug(f"Config: delay data: {delay}")
 
     instance = IDEALLEDInstance(
-        entry.data[CONF_MAC], delay, fw_version, hass, settle, gamma, entry_id=entry.entry_id
+        entry.data[CONF_MAC], delay, fw_version, hass, settle, gamma, entry_id=entry.entry_id,
+        max_brightness=entry.options.get(CONF_MAX_BRIGHTNESS, DEFAULT_MAX_BRIGHTNESS),
+        led_count=entry.options.get(CONF_LED_COUNT, DEFAULT_LED_COUNT),
     )
     #hass.data.setdefault(DOMAIN, {})[entry.entry_id] = instance
     hass.data.setdefault(DOMAIN, {})
