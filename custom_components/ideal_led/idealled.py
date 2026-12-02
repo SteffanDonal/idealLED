@@ -798,7 +798,7 @@ class IDEALLEDInstance:
                 text = await asyncio.wait_for(self._ack_queue.get(), ACK_TIMEOUT)
                 if text.startswith("ERROR"):
                     raise HomeAssistantError(f"{self.name} rejected the transfer (waiting for {expected})")
-                if text == expected:
+                if text.startswith(expected):  # per-packet acks carry a trailing index byte
                     return
         except asyncio.TimeoutError as err:
             raise HomeAssistantError(f"{self.name} did not reply with {expected}") from err
@@ -1163,11 +1163,14 @@ class IDEALLEDInstance:
         self._effect_speed = speed
         LOGGER.debug(f"Effect speed set to {speed}")
         if self.is_type2:
-            await self._send_speed()
+            # The controller only takes a new speed with the effect command itself.
+            kind = TYPE2_EFFECTS[self._effect][0] if self._effect in TYPE2_EFFECTS else None
+            if self._is_on and kind in ("basic", "multicolour"):
+                await self._reapply_mode()
         # TYPE1: if an effect is currently active, reapply it with the new speed
         elif self._effect is not None:
             await self.set_effect(self._effect, self._brightness)
 
     @retry_bluetooth_connection_error
-    async def _send_speed(self) -> None:
-        await self._write(protocol.speed(self._effect_speed))
+    async def _reapply_mode(self) -> None:
+        await self._apply_mode()

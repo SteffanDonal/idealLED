@@ -19,7 +19,6 @@ def test_direct_commands():
     assert protocol.power(False) == block("05 54 55 52 4E 00")
     assert protocol.light(50) == word(6, "LIGHT", 0x32)
     assert protocol.light(10) == word(6, "LIGHT", 0x0A)
-    assert protocol.speed(80) == word(6, "SPEED", 0x50)
     assert protocol.direction(True) == word(7, "DIRECT", 1)
     assert protocol.direction(False) == word(7, "DIRECT", 0)
     assert protocol.locate() == word(4, "MOVE")

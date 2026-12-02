@@ -73,10 +73,6 @@ def light(percent: int) -> bytes:
     return _block(6, b"LIGHT", _check("brightness", percent, 0, 100))
 
 
-def speed(value: int) -> bytes:
-    return _block(6, b"SPEED", _check("speed", value, 1, 100))
-
-
 def direction(reverse: bool) -> bytes:
     return _block(7, b"DIRECT", int(reverse))
 
