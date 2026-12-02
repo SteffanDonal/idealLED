@@ -18,25 +18,32 @@ If a light is powered on but never shows up as discovered, it may be too far fro
 
 ## Supported Features
 
+All lights:
+
 - On / Off
-- Set RGB colour of entire strip
-- Set DIY LED patterns (not supported in Home Assistant)
-- Set brightness
-- Set effect & effect speed (see the TYPE1 note below)
-- Bulk paint entire strip using collections feature
+- Solid colour and brightness
+- Effects
 - Automatic discovery of supported devices in Home Assistant
+
+TYPE2 lights also get:
+
+- Effect list as the mode selector: `Basic 1..10`, `Multicolour 1..10`, `Microphone 1..5`, `Drawing`, `Saved drawing`, `Scene cycle`
+- Palette lights (colour pickers, under the device's configuration entities)
+  - `Color A`, `Color B`: the two colours of the Basic effects
+  - `Multicolor A..G`: the colours of the Multicolour effects. The ones switched on are used, in order (minimum two)
+- Effect speed, reverse direction, microphone sensitivity, locate button
+- [Services](#services) for drawing and scene cycles
 
 ### Known issues with TYPE1 lights
 
-- The effect speed slider currently only works on TYPE2 lights.  On TYPE1 lights it has no effect.
-- Choosing an effect on a TYPE1 light also sets the controller's brightness to a low level, so effects can look dim.
-
-Both are being looked at (see #48).
+- The effect speed slider has no effect.
+- Choosing an effect also sets the controller's brightness to a low level, so effects can look dim.
 
 ## Not supported
 
-- Discovery of current light state
+- Discovery of current light state. Home Assistant restores the last state it set
 - On-chip timer functionality
+- LED count, LED type and multi-controller settings
 
 ## Home Assistant
 
@@ -61,6 +68,44 @@ Open Settings -> Devices & Services -> iDeal LED -> Configure to change:
 - **Disconnect delay**: seconds of inactivity before the integration drops the Bluetooth connection. `0` means never disconnect.
 - **Settle time**: seconds to wait after connecting before the first command (0 to 10, default 3). Raise this if the light turns itself back on after being switched off.
 - **Colour gamma**: gamma correction for colours, 1 to 3 (default 1, which is off). Try `2.2` if mixed colours look wrong, for example purple looking light blue. It only changes the colour balance, not the brightness.
+- **Maximum brightness** (TYPE2): percent of the controller's output used at full Home Assistant brightness (default 100). Lower it to limit power draw.
+- **Number of LEDs** (TYPE2): string length used for drawings (default 100). It is not written to the light.
+
+### Services
+
+All target the main light entity of a TYPE2 light. Colours are `[red, green, blue]`, 0 to 255. Positions are zero-based.
+
+| Service | Data | Effect to select |
+| --- | --- | --- |
+| `ideal_led.draw` | `items` | Switches to `Drawing` |
+| `ideal_led.fill` | `rgb` | Switches to `Drawing` |
+| `ideal_led.upload_drawing` | `items` (LEDs not listed are off) | `Saved drawing` |
+| `ideal_led.upload_scene_cycle` | `interval` (seconds per scene), `scenes` (1 to 8) | `Scene cycle` |
+
+An item is `{position, rgb}` or `{start, end, rgb}`.
+
+A scene is one of the following, with optional `speed` and `reverse`. Omitted colours come from the palette lights.
+
+- `{effect: Solid, rgb}`
+- `{effect: "Basic N", colors: [a, b]}`
+- `{effect: "Multicolour N", colors: [2 to 7 colours]}`
+- `{drawing: [items]}`
+
+```yaml
+service: ideal_led.upload_scene_cycle
+target:
+  entity_id: light.my_string
+data:
+  interval: 10
+  scenes:
+    - effect: Solid
+      rgb: [255, 0, 0]
+    - effect: Multicolour 1
+    - drawing:
+        - start: 0
+          end: 9
+          rgb: [0, 255, 0]
+```
 
 ### Colours look off?
 
